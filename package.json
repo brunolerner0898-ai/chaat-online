@@ -10,6 +10,8 @@
     "node": ">=18"
   },
   "dependencies": {
+    "@twemoji/api": "^17.0.3",
+    "@twemoji/svg": "^15.0.0",
     "express": "^4.21.2",
     "multer": "^1.4.5-lts.1",
     "socket.io": "^4.8.1"

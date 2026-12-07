@@ -34,6 +34,19 @@ body {
 
 .oculto { display: none !important; }
 
+/* Botões não herdam a cor do texto por padrão; isto corrige */
+button { color: inherit; }
+
+/* Emojis viram imagens (Twemoji) — este é o tamanho delas no texto */
+img.emoji {
+  width: 1.2em; height: 1.2em;
+  margin: 0 .05em;
+  vertical-align: -0.22em;
+  display: inline-block;
+}
+#grade-emoji img.emoji { width: 26px; height: 26px; vertical-align: middle; }
+#barra-reacoes img.emoji { width: 24px; height: 24px; vertical-align: middle; }
+
 /* ============ BOTÕES E CAMPOS ============ */
 .btn {
   background: var(--gradiente);
@@ -185,6 +198,34 @@ label small { font-weight: 400; }
 }
 #btn-menu { background: none; border: 0; color: var(--texto); font-size: 22px; cursor: pointer; }
 
+/* ============ ADMINISTRADOR ============ */
+#painel-admin { display: flex; flex-direction: column; gap: 8px; }
+.selo-admin {
+  font-size: 13px; font-weight: 700; color: #ffd76a;
+  background: rgba(255, 215, 106, 0.1); border: 1px solid rgba(255, 215, 106, 0.25);
+  padding: 8px 10px; border-radius: 10px;
+}
+#painel-admin .btn-secundario { width: 100%; text-align: left; }
+
+#lista-online .nome { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.coroa { font-size: 13px; }
+.acoes-admin { display: flex; gap: 2px; opacity: 0; transition: opacity .15s; }
+#lista-online li:hover .acoes-admin { opacity: 1; }
+@media (hover: none) { .acoes-admin { opacity: 1; } }
+.acoes-admin button, #lista-banidos button {
+  background: var(--painel-3); border: 0; border-radius: 8px;
+  font: inherit; font-size: 12px; padding: 4px 7px; cursor: pointer;
+}
+.acoes-admin button:hover { background: #5a2a36; }
+
+#bloco-banidos { display: flex; flex-direction: column; gap: 8px; }
+#lista-banidos { list-style: none; display: flex; flex-direction: column; gap: 4px; }
+#lista-banidos li {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 14px; color: var(--texto-2); padding: 4px 8px;
+}
+#lista-banidos button:hover { background: #2a5a3a; }
+
 /* ============ MENSAGENS ============ */
 #mensagens {
   flex: 1; overflow-y: auto;
@@ -240,6 +281,7 @@ label small { font-weight: 400; }
   transition: opacity .15s; flex-shrink: 0;
 }
 .linha:hover .btn-reagir { opacity: 1; }
+.btn-apagar:hover { background: #5a2a36; }
 @media (hover: none) { .btn-reagir { opacity: .6; } }
 
 /* Reações embaixo da mensagem */
@@ -259,7 +301,7 @@ label small { font-weight: 400; }
   margin: 14px 0 4px;
 }
 
-.bolha img {
+.bolha img:not(.emoji) {
   display: block; max-width: 100%; max-height: 320px;
   border-radius: 12px; cursor: zoom-in;
 }

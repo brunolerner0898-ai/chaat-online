@@ -1,9 +1,11 @@
 // =============================================================
-//  SERVIDOR DO CHAT  (versão 2: fotos de perfil + reações)
+//  SERVIDOR DO CHAT  (versão 4: administrador da sala)
 //  - Express: entrega os arquivos do site e recebe uploads
 //  - Socket.IO: conexão em tempo real (mensagens, online, digitando, reações)
 //  - Multer: salva os arquivos enviados na pasta /uploads
 //  - Dados (salas e mensagens) ficam em arquivos JSON na pasta /data
+//  - Quem cria a sala recebe uma "chave de admin" secreta e pode
+//    expulsar, banir e apagar mensagens.
 // =============================================================
 
 const express = require("express");
@@ -40,7 +42,8 @@ function saveJSON(file, data) {
   fs.writeFileSync(file, JSON.stringify(data, null, 2));
 }
 
-const rooms = loadJSON(ROOMS_FILE, {});       // { salaId: { id, name, passwordHash, avatars, createdAt } }
+// rooms: { salaId: { id, name, passwordHash, adminKeyHash, avatars, banned, createdAt } }
+const rooms = loadJSON(ROOMS_FILE, {});
 const messages = loadJSON(MESSAGES_FILE, {}); // { salaId: [mensagens...] }
 
 // Salva no disco com um pequeno atraso para não gravar a cada mensagem
@@ -55,9 +58,9 @@ function scheduleSave() {
 
 // ---------- Funções auxiliares ----------
 const newId = (bytes = 6) => crypto.randomBytes(bytes).toString("hex");
-const hashPassword = (pwd) =>
-  crypto.createHash("sha256").update("chat-salt:" + pwd).digest("hex");
+const hash = (txt) => crypto.createHash("sha256").update("chat-salt:" + txt).digest("hex");
 const clean = (txt, max) => String(txt || "").trim().slice(0, max);
+const mesmoNome = (a, b) => a.toLowerCase() === b.toLowerCase();
 
 // Aceita só dois tipos de foto de perfil:
 //  1) foto do Google (endereço https://...googleusercontent.com)
@@ -80,14 +83,51 @@ function addMessage(roomId, msg) {
   io.to(roomId).emit("message", msg);
 }
 
-// Sessões ativas: token -> { roomId, name, socketId }
+// Sessões ativas: token -> { roomId, name, socketId, clientId, isAdmin }
 // O token prova que a pessoa entrou na sala (usado no upload).
 const sessions = new Map();
 
+function sessoesDaSala(roomId) {
+  return [...sessions.values()].filter((s) => s.roomId === roomId);
+}
+
+// Lista de quem está online: [{ name, admin }]
 function onlineUsers(roomId) {
-  const names = [];
-  for (const s of sessions.values()) if (s.roomId === roomId) names.push(s.name);
-  return [...new Set(names)].sort((a, b) => a.localeCompare(b));
+  const porNome = new Map();
+  for (const s of sessoesDaSala(roomId)) {
+    porNome.set(s.name, (porNome.get(s.name) || false) || s.isAdmin);
+  }
+  return [...porNome]
+    .map(([name, admin]) => ({ name, admin }))
+    .sort((a, b) => b.admin - a.admin || a.name.localeCompare(b.name));
+}
+
+function avisarOnline(roomId) {
+  io.to(roomId).emit("online", onlineUsers(roomId));
+}
+
+// Manda a lista de banidos só para os admins da sala
+function avisarBanidos(roomId) {
+  const room = rooms[roomId];
+  for (const s of sessoesDaSala(roomId)) {
+    if (s.isAdmin) io.to(s.socketId).emit("banned-list", room.banned.names);
+  }
+}
+
+// Tira alguém da sala agora (todas as abas abertas com aquele apelido)
+function expulsar(roomId, name, motivo, acao) {
+  let alguem = false;
+  for (const s of sessoesDaSala(roomId)) {
+    if (!mesmoNome(s.name, name) || s.isAdmin) continue;
+    s.expulso = acao; // "foi expulso(a)" ou "foi banido(a)"
+    const sock = io.sockets.sockets.get(s.socketId);
+    if (sock) {
+      sock.emit("kicked", { motivo });
+      sock.disconnect(true);
+    }
+    alguem = true;
+  }
+  return alguem;
 }
 
 // ---------- Express ----------
@@ -97,6 +137,16 @@ const io = new Server(server, { maxHttpBufferSize: 1e6 });
 
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "public")));
+
+// Emojis coloridos (Twemoji) servidos pelo nosso próprio servidor.
+// Assim eles aparecem coloridos até no Windows 7, sem depender de outro site.
+app.get("/twemoji.js", (req, res) =>
+  res.sendFile(require.resolve("@twemoji/api/dist/twemoji.min.js"))
+);
+app.use(
+  "/twemoji/svg",
+  express.static(path.dirname(require.resolve("@twemoji/svg/2764.svg")), { maxAge: "30d" })
+);
 
 // Arquivos enviados: imagens abrem no navegador, o resto vira download
 app.use(
@@ -116,21 +166,24 @@ app.get("/api/config", (req, res) => {
   res.json({ googleClientId: GOOGLE_CLIENT_ID || null });
 });
 
-// Criar sala nova
+// Criar sala nova. Quem cria recebe a chave secreta de administrador.
 app.post("/api/rooms", (req, res) => {
   const name = clean(req.body.name, 40) || "Minha sala";
   const password = clean(req.body.password, 64);
   const id = newId(4);
+  const adminKey = newId(16);
   rooms[id] = {
     id,
     name,
-    passwordHash: password ? hashPassword(password) : null,
+    passwordHash: password ? hash(password) : null,
+    adminKeyHash: hash(adminKey), // guardamos só o "hash", nunca a chave em si
     avatars: {},
+    banned: { names: [], clients: [] },
     createdAt: Date.now(),
   };
   messages[id] = [];
   scheduleSave();
-  res.json({ id, name, hasPassword: !!password });
+  res.json({ id, name, hasPassword: !!password, adminKey });
 });
 
 // Ver informações públicas de uma sala (usado pelo link de convite)
@@ -188,16 +241,39 @@ app.post("/api/upload", (req, res) => {
 io.on("connection", (socket) => {
   let token = null; // sessão deste navegador
 
+  // Atalho: devolve a sessão só se a pessoa for admin
+  const sessaoAdmin = () => {
+    const s = sessions.get(token);
+    return s && s.isAdmin ? s : null;
+  };
+
   // Entrar numa sala
-  socket.on("join", ({ roomId, name, password, avatar } = {}, reply) => {
+  socket.on("join", ({ roomId, name, password, avatar, adminKey, clientId } = {}, reply) => {
     if (typeof reply !== "function") return;
     const room = rooms[roomId];
     name = clean(name, 24);
+    clientId = clean(clientId, 40);
     if (!room) return reply({ error: "Sala não encontrada" });
     if (!name) return reply({ error: "Digite um apelido" });
-    if (room.passwordHash && hashPassword(clean(password, 64)) !== room.passwordHash) {
+    if (room.passwordHash && hash(clean(password, 64)) !== room.passwordHash) {
       return reply({ error: "Senha incorreta" });
     }
+
+    const isAdmin = !!adminKey && hash(clean(adminKey, 64)) === room.adminKeyHash;
+    if (!room.banned) room.banned = { names: [], clients: [] };
+
+    if (!isAdmin) {
+      const banido =
+        room.banned.names.some((n) => mesmoNome(n, name)) ||
+        (clientId && room.banned.clients.includes(clientId));
+      if (banido) return reply({ error: "Você foi banido desta sala 🚫" });
+    }
+
+    // Impede duas pessoas diferentes de usarem o mesmo apelido ao mesmo tempo
+    const emUso = sessoesDaSala(roomId).some(
+      (s) => mesmoNome(s.name, name) && s.clientId !== clientId
+    );
+    if (emUso) return reply({ error: "Esse apelido já está em uso nesta sala" });
 
     // Guarda a foto da pessoa nesta sala (ou apaga, se ela tirou a foto)
     if (!room.avatars) room.avatars = {};
@@ -207,11 +283,12 @@ io.on("connection", (socket) => {
     scheduleSave();
 
     token = newId(16);
-    sessions.set(token, { roomId, name, socketId: socket.id });
+    sessions.set(token, { roomId, name, socketId: socket.id, clientId, isAdmin });
     socket.join(roomId);
 
     reply({
       token,
+      isAdmin,
       room: { id: room.id, name: room.name },
       history: messages[roomId] || [],
       avatars: room.avatars,
@@ -219,7 +296,8 @@ io.on("connection", (socket) => {
 
     io.to(roomId).emit("avatars", room.avatars);
     addMessage(roomId, { id: newId(), type: "system", text: `${name} entrou na sala`, time: Date.now() });
-    io.to(roomId).emit("online", onlineUsers(roomId));
+    avisarOnline(roomId);
+    if (isAdmin) socket.emit("banned-list", room.banned.names);
   });
 
   // Mensagem de texto
@@ -251,20 +329,86 @@ io.on("connection", (socket) => {
     io.to(s.roomId).emit("reaction", { msgId, reactions: msg.reactions });
   });
 
+  // ===== Comandos do administrador =====
+
+  // Expulsar: tira a pessoa agora, mas ela pode voltar pelo convite
+  socket.on("kick", ({ name } = {}) => {
+    const s = sessaoAdmin();
+    if (!s || !name || mesmoNome(name, s.name)) return;
+    expulsar(s.roomId, name, "Você foi expulso da sala pelo administrador.", "foi expulso(a)");
+  });
+
+  // Banir: tira a pessoa e impede que ela volte (pelo apelido e pelo navegador)
+  socket.on("ban", ({ name } = {}) => {
+    const s = sessaoAdmin();
+    name = clean(name, 24);
+    if (!s || !name || mesmoNome(name, s.name)) return;
+    const room = rooms[s.roomId];
+
+    if (!room.banned.names.some((n) => mesmoNome(n, name))) room.banned.names.push(name);
+    for (const outra of sessoesDaSala(s.roomId)) {
+      if (mesmoNome(outra.name, name) && outra.clientId && !room.banned.clients.includes(outra.clientId)) {
+        room.banned.clients.push(outra.clientId);
+      }
+    }
+    // Guardamos qual navegador pertence a qual nome, para poder desbanir depois
+    room.banned.clientNames = room.banned.clientNames || {};
+    for (const outra of sessoesDaSala(s.roomId)) {
+      if (mesmoNome(outra.name, name) && outra.clientId) room.banned.clientNames[outra.clientId] = name;
+    }
+    scheduleSave();
+
+    expulsar(s.roomId, name, "Você foi banido desta sala 🚫", "foi banido(a)");
+    avisarBanidos(s.roomId);
+  });
+
+  // Desbanir
+  socket.on("unban", ({ name } = {}) => {
+    const s = sessaoAdmin();
+    if (!s || !name) return;
+    const b = rooms[s.roomId].banned;
+    b.names = b.names.filter((n) => !mesmoNome(n, name));
+    const nomesDosClientes = b.clientNames || {};
+    b.clients = b.clients.filter((c) => !nomesDosClientes[c] || !mesmoNome(nomesDosClientes[c], name));
+    scheduleSave();
+    avisarBanidos(s.roomId);
+  });
+
+  // Apagar uma mensagem (de qualquer pessoa)
+  socket.on("delete-message", ({ msgId } = {}) => {
+    const s = sessaoAdmin();
+    if (!s) return;
+    const lista = messages[s.roomId] || [];
+    const i = lista.findIndex((m) => m.id === msgId);
+    if (i === -1) return;
+    const [apagada] = lista.splice(i, 1);
+    // Se era um arquivo, apaga também do disco
+    if (apagada.type === "file") {
+      fs.unlink(path.join(UPLOAD_DIR, path.basename(apagada.file.url)), () => {});
+    }
+    scheduleSave();
+    io.to(s.roomId).emit("message-deleted", msgId);
+  });
+
   // "Fulano está digitando..."
   socket.on("typing", (isTyping) => {
     const s = sessions.get(token);
     if (s) socket.to(s.roomId).emit("typing", { name: s.name, isTyping: !!isTyping });
   });
 
-  // Saiu (fechou a aba, caiu a internet etc.)
+  // Saiu (fechou a aba, caiu a internet, foi expulso etc.)
   socket.on("disconnect", () => {
     const s = sessions.get(token);
     if (!s) return;
     sessions.delete(token);
     socket.to(s.roomId).emit("typing", { name: s.name, isTyping: false });
-    addMessage(s.roomId, { id: newId(), type: "system", text: `${s.name} saiu da sala`, time: Date.now() });
-    io.to(s.roomId).emit("online", onlineUsers(s.roomId));
+    // Se ainda tem outra aba aberta com o mesmo nome, não avisa que saiu
+    const aindaOnline = sessoesDaSala(s.roomId).some((o) => o.name === s.name);
+    if (!aindaOnline) {
+      const texto = s.expulso ? `${s.name} ${s.expulso}` : `${s.name} saiu da sala`;
+      addMessage(s.roomId, { id: newId(), type: "system", text: texto, time: Date.now() });
+    }
+    avisarOnline(s.roomId);
   });
 });
 

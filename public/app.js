@@ -12,6 +12,25 @@ let salaAtual = null;
 let historico = [];   // todas as mensagens da sala (para redesenhar quando preciso)
 let fotos = {};       // { apelido: endereço da foto }
 let minhaFoto = localStorage.getItem("avatar") || "";
+let souAdmin = false;
+let foiExpulso = false;
+
+// Identificador deste navegador (usado para o banimento funcionar mesmo trocando de apelido)
+let clientId = localStorage.getItem("client-id");
+if (!clientId) {
+  clientId = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, "0")).join("");
+  localStorage.setItem("client-id", clientId);
+}
+
+// Chaves de administrador ficam guardadas no navegador de quem criou a sala
+function chavesAdmin() {
+  try { return JSON.parse(localStorage.getItem("chaves-admin")) || {}; } catch { return {}; }
+}
+function guardarChaveAdmin(salaId, chave) {
+  const todas = chavesAdmin();
+  todas[salaId] = chave;
+  localStorage.setItem("chaves-admin", JSON.stringify(todas));
+}
 
 // ---------- Utilidades ----------
 function mostrarErro(texto) { $("erro").textContent = texto || ""; }
@@ -161,7 +180,13 @@ prepararGoogle();
 
 // ---------- Tela de entrada ----------
 // Se a URL tiver ?sala=xxxx, a pessoa veio por um convite
-const salaDoConvite = new URLSearchParams(location.search).get("sala");
+const parametros = new URLSearchParams(location.search);
+const salaDoConvite = parametros.get("sala");
+// Link de admin (?sala=xxx&admin=chave): guarda a chave e tira ela da barra de endereço
+if (salaDoConvite && parametros.get("admin")) {
+  guardarChaveAdmin(salaDoConvite, parametros.get("admin"));
+  history.replaceState(null, "", "/?sala=" + salaDoConvite);
+}
 $("apelido").value = localStorage.getItem("apelido") || "";
 $("apelido").addEventListener("input", atualizarPreviewAvatar);
 atualizarPreviewAvatar();
@@ -195,6 +220,7 @@ $("btn-criar").onclick = async () => {
     body: JSON.stringify({ name: $("nome-sala").value, password: senha }),
   });
   const sala = await resp.json();
+  guardarChaveAdmin(sala.id, sala.adminKey); // quem cria a sala é o admin
   entrar(sala.id, nome, senha);
 };
 
@@ -213,14 +239,23 @@ document.querySelectorAll("#tela-entrada input").forEach((input) => {
 // Pede ao servidor para entrar na sala
 function entrar(roomId, name, password) {
   mostrarErro("");
-  socket.emit("join", { roomId, name, password, avatar: minhaFoto }, (resp) => {
-    if (resp.error) return mostrarErro(resp.error);
+  const adminKey = chavesAdmin()[roomId] || "";
+  socket.emit("join", { roomId, name, password, avatar: minhaFoto, adminKey, clientId }, (resp) => {
+    if (resp.error) {
+      // Se a reconexão falhar (ex: foi banido), volta para a tela de entrada
+      if (salaAtual) voltarParaEntrada();
+      return mostrarErro(resp.error);
+    }
 
     meuNome = name;
     meuToken = resp.token;
     salaAtual = resp.room;
     fotos = resp.avatars || {};
     historico = resp.history;
+    souAdmin = resp.isAdmin;
+    foiExpulso = false;
+    $("painel-admin").classList.toggle("oculto", !souAdmin);
+    $("bloco-banidos").classList.add("oculto");
     localStorage.setItem("apelido", name);
     // Guardamos a senha só nesta aba, para reconectar se a internet cair
     sessionStorage.setItem("senha-" + roomId, password || "");
@@ -241,7 +276,7 @@ function entrar(roomId, name, password) {
 
 // Se a conexão cair e voltar, entra de novo automaticamente
 socket.on("connect", () => {
-  if (salaAtual) {
+  if (salaAtual && !foiExpulso) {
     const senha = sessionStorage.getItem("senha-" + salaAtual.id) || "";
     entrar(salaAtual.id, meuNome, senha);
   }
@@ -320,6 +355,16 @@ function criarMensagem(msg, anterior) {
   btnReagir.onclick = (e) => { e.stopPropagation(); abrirBarraReacoes(msg.id, btnReagir); };
   area.appendChild(btnReagir);
 
+  // Só o admin vê a lixeira para apagar qualquer mensagem
+  if (souAdmin) {
+    const btnApagar = criar("button", "btn-reagir btn-apagar", "🗑️");
+    btnApagar.title = "Apagar mensagem";
+    btnApagar.onclick = () => {
+      if (confirm("Apagar esta mensagem para todos?")) socket.emit("delete-message", { msgId: msg.id });
+    };
+    area.appendChild(btnApagar);
+  }
+
   corpo.appendChild(area);
   corpo.appendChild(criarReacoes(msg));
   linha.appendChild(corpo);
@@ -388,19 +433,99 @@ function reagir(msgId, emoji) {
 }
 
 // Lista de quem está online (com foto)
-socket.on("online", (nomes) => {
-  $("qtd-online").textContent = nomes.length;
+socket.on("online", (pessoas) => {
+  $("qtd-online").textContent = pessoas.length;
   const ul = $("lista-online");
   ul.innerHTML = "";
-  nomes.forEach((n) => {
+  pessoas.forEach(({ name, admin }) => {
     const li = criar("li");
     const foto = criar("span", "com-status");
-    foto.appendChild(criarAvatar(n, fotos[n], "pequeno"));
+    foto.appendChild(criarAvatar(name, fotos[name], "pequeno"));
     li.appendChild(foto);
-    li.appendChild(criar("span", "", n === meuNome ? n + " (você)" : n));
+    li.appendChild(criar("span", "nome", name === meuNome ? name + " (você)" : name));
+    if (admin) {
+      const coroa = criar("span", "coroa", "👑");
+      coroa.title = "Administrador";
+      li.appendChild(coroa);
+    }
+
+    // Botões de expulsar/banir (só para o admin, e não em si mesmo)
+    if (souAdmin && name !== meuNome) {
+      const acoes = criar("span", "acoes-admin");
+      const kick = criar("button", "", "🦶");
+      kick.title = "Expulsar (pode voltar pelo convite)";
+      kick.onclick = () => {
+        if (confirm(`Expulsar ${name} da sala?`)) socket.emit("kick", { name });
+      };
+      const ban = criar("button", "", "🚫");
+      ban.title = "Banir (não pode mais voltar)";
+      ban.onclick = () => {
+        if (confirm(`Banir ${name}? Ele(a) não vai conseguir entrar de novo.`)) socket.emit("ban", { name });
+      };
+      acoes.appendChild(kick);
+      acoes.appendChild(ban);
+      li.appendChild(acoes);
+    }
     ul.appendChild(li);
   });
 });
+
+// ---------- Moderação ----------
+// Fui expulso ou banido: volto para a tela inicial com o aviso
+socket.on("kicked", ({ motivo }) => {
+  foiExpulso = true;
+  voltarParaEntrada();
+  mostrarErro(motivo);
+});
+
+// Depois de expulso, o servidor corta a conexão; reconectamos para poder
+// entrar em outra sala (sem entrar de novo na mesma automaticamente)
+socket.on("disconnect", (motivo) => {
+  if (motivo === "io server disconnect") socket.connect();
+});
+
+function voltarParaEntrada() {
+  salaAtual = null;
+  souAdmin = false;
+  fecharPaineis();
+  $("tela-chat").classList.add("oculto");
+  $("tela-entrada").classList.remove("oculto");
+  document.title = "Papo — Chat Online";
+}
+
+// Uma mensagem foi apagada pelo admin
+socket.on("message-deleted", (msgId) => {
+  historico = historico.filter((m) => m.id !== msgId);
+  const estavaNoFim = estaNoFim();
+  desenharTudo();
+  if (estavaNoFim) rolarParaFim();
+});
+
+// Lista de banidos (só o admin recebe)
+socket.on("banned-list", (nomes) => {
+  $("bloco-banidos").classList.toggle("oculto", !nomes.length);
+  const ul = $("lista-banidos");
+  ul.innerHTML = "";
+  nomes.forEach((n) => {
+    const li = criar("li");
+    li.appendChild(criar("span", "", n));
+    const b = criar("button", "", "Desbanir");
+    b.onclick = () => socket.emit("unban", { name: n });
+    li.appendChild(b);
+    ul.appendChild(li);
+  });
+});
+
+// Link de admin: abre a sala como administrador em outro computador
+$("btn-link-admin").onclick = async () => {
+  const link = location.origin + "/?sala=" + salaAtual.id + "&admin=" + chavesAdmin()[salaAtual.id];
+  try {
+    await navigator.clipboard.writeText(link);
+    aviso("Link de admin copiado. NÃO mande para ninguém!");
+  } catch {
+    prompt("Seu link de admin (não compartilhe):", link);
+  }
+};
 
 // ---------- "Fulano está digitando..." ----------
 const digitando = new Set();
@@ -613,4 +738,23 @@ $("btn-convite").onclick = async () => {
 };
 
 $("btn-menu").onclick = () => $("lateral").classList.toggle("aberto");
+
+// ---------- Emojis coloridos em qualquer computador (Twemoji) ----------
+// Sistemas antigos (como o Windows 7) mostram emojis em preto e branco.
+// O Twemoji troca cada emoji do texto por uma imagem colorida.
+// O MutationObserver "vigia" a página: tudo que for adicionado depois
+// (mensagens novas, painel de emojis, reações) também é convertido.
+if (window.twemoji) {
+  const opcoes = { base: "/twemoji/", folder: "svg", ext: ".svg" };
+  const converter = (no) => {
+    const alvo = no.nodeType === Node.TEXT_NODE ? no.parentNode : no;
+    if (alvo && alvo.nodeType === Node.ELEMENT_NODE && !alvo.matches("img.emoji")) {
+      twemoji.parse(alvo, opcoes);
+    }
+  };
+  converter(document.body);
+  new MutationObserver((mudancas) => {
+    for (const m of mudancas) m.addedNodes.forEach(converter);
+  }).observe(document.body, { childList: true, subtree: true });
+}
 $("mensagens").addEventListener("click", () => $("lateral").classList.remove("aberto"));
