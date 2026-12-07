@@ -1,5 +1,5 @@
 // =============================================================
-//  LADO DO NAVEGADOR
+//  LADO DO NAVEGADOR  (versão 2: fotos, emojis e reações)
 //  Controla as telas, conversa com o servidor e desenha as mensagens
 // =============================================================
 
@@ -9,7 +9,9 @@ const socket = io(); // conecta no servidor em tempo real
 let meuNome = "";
 let meuToken = "";
 let salaAtual = null;
-let ultimoAutor = null; // para agrupar mensagens seguidas da mesma pessoa
+let historico = [];   // todas as mensagens da sala (para redesenhar quando preciso)
+let fotos = {};       // { apelido: endereço da foto }
+let minhaFoto = localStorage.getItem("avatar") || "";
 
 // ---------- Utilidades ----------
 function mostrarErro(texto) { $("erro").textContent = texto || ""; }
@@ -40,16 +42,135 @@ function criar(tag, classe, texto) {
   return el;
 }
 
+// ---------- Avatares (fotos de perfil) ----------
+// Gera sempre a mesma cor para o mesmo nome
+function corDoNome(nome) {
+  let h = 0;
+  for (const c of nome) h = (h * 31 + c.codePointAt(0)) % 360;
+  return `hsl(${h} 55% 48%)`;
+}
+
+function iniciais(nome) {
+  const partes = nome.trim().split(/\s+/);
+  const letras = partes.length > 1 ? partes[0][0] + partes[1][0] : [...nome].slice(0, 2).join("");
+  return letras.toUpperCase();
+}
+
+// Cria o círculo com a foto; se não houver foto (ou ela falhar), mostra as iniciais
+function criarAvatar(nome, foto, classeExtra = "") {
+  const bolinhaIniciais = () => {
+    const div = criar("div", "avatar " + classeExtra, iniciais(nome || "?"));
+    div.style.background = corDoNome(nome || "?");
+    return div;
+  };
+  if (!foto) return bolinhaIniciais();
+
+  const img = criar("img", "avatar " + classeExtra);
+  img.src = foto;
+  img.alt = nome;
+  img.referrerPolicy = "no-referrer"; // necessário para fotos do Google carregarem
+  img.onerror = () => img.replaceWith(bolinhaIniciais());
+  return img;
+}
+
+function atualizarPreviewAvatar() {
+  const nome = $("apelido").value.trim() || "?";
+  const alvo = $("preview-avatar");
+  alvo.innerHTML = "";
+  alvo.appendChild(criarAvatar(nome, minhaFoto));
+  $("btn-tirar-foto").classList.toggle("oculto", !minhaFoto);
+}
+
+// Reduz a foto escolhida para 128x128 (recorte quadrado no centro)
+function reduzirFoto(arquivo) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const lado = Math.min(img.width, img.height);
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 128;
+      canvas.getContext("2d").drawImage(
+        img, (img.width - lado) / 2, (img.height - lado) / 2, lado, lado, 0, 0, 128, 128
+      );
+      URL.revokeObjectURL(img.src);
+      resolve(canvas.toDataURL("image/jpeg", 0.85));
+    };
+    img.onerror = reject;
+    img.src = URL.createObjectURL(arquivo);
+  });
+}
+
+const escolherFoto = () => $("input-foto").click();
+$("btn-foto").onclick = escolherFoto;
+$("btn-escolher-foto").onclick = escolherFoto;
+$("input-foto").onchange = async (e) => {
+  const arquivo = e.target.files[0];
+  e.target.value = "";
+  if (!arquivo) return;
+  try {
+    minhaFoto = await reduzirFoto(arquivo);
+    localStorage.setItem("avatar", minhaFoto);
+    atualizarPreviewAvatar();
+  } catch {
+    mostrarErro("Não consegui abrir essa imagem");
+  }
+};
+$("btn-tirar-foto").onclick = () => {
+  minhaFoto = "";
+  localStorage.removeItem("avatar");
+  atualizarPreviewAvatar();
+};
+
+// ---------- Login com Google (só pega nome e foto) ----------
+// Lê o "crachá" (JWT) que o Google devolve e extrai os dados dele
+function lerCrachaGoogle(token) {
+  const parte = token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+  const bytes = Uint8Array.from(atob(parte), (c) => c.charCodeAt(0));
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+
+async function prepararGoogle() {
+  const config = await fetch("/api/config").then((r) => r.json()).catch(() => ({}));
+  if (!config.googleClientId) return; // login Google não configurado
+
+  const script = document.createElement("script");
+  script.src = "https://accounts.google.com/gsi/client";
+  script.onload = () => {
+    google.accounts.id.initialize({
+      client_id: config.googleClientId,
+      callback: ({ credential }) => {
+        const dados = lerCrachaGoogle(credential);
+        if (dados.picture) {
+          minhaFoto = dados.picture;
+          localStorage.setItem("avatar", minhaFoto);
+        }
+        if (!$("apelido").value.trim() && dados.given_name) {
+          $("apelido").value = dados.given_name.slice(0, 24);
+        }
+        atualizarPreviewAvatar();
+        aviso("Foto do Google carregada!");
+      },
+    });
+    google.accounts.id.renderButton($("google-btn"), {
+      theme: "filled_black", size: "medium", shape: "pill", text: "signin_with", locale: "pt-BR",
+    });
+  };
+  document.head.appendChild(script);
+}
+prepararGoogle();
+
 // ---------- Tela de entrada ----------
 // Se a URL tiver ?sala=xxxx, a pessoa veio por um convite
 const salaDoConvite = new URLSearchParams(location.search).get("sala");
 $("apelido").value = localStorage.getItem("apelido") || "";
+$("apelido").addEventListener("input", atualizarPreviewAvatar);
+atualizarPreviewAvatar();
 
 async function prepararConvite() {
   if (!salaDoConvite) return;
   const resp = await fetch("/api/rooms/" + encodeURIComponent(salaDoConvite));
   if (!resp.ok) {
-    mostrarErro("Esse convite não é válido. Crie uma sala nova.");
+    mostrarErro("Esse convite não é válido (a sala pode ter sido apagada). Crie uma sala nova.");
     history.replaceState(null, "", "/");
     return;
   }
@@ -92,12 +213,14 @@ document.querySelectorAll("#tela-entrada input").forEach((input) => {
 // Pede ao servidor para entrar na sala
 function entrar(roomId, name, password) {
   mostrarErro("");
-  socket.emit("join", { roomId, name, password }, (resp) => {
+  socket.emit("join", { roomId, name, password, avatar: minhaFoto }, (resp) => {
     if (resp.error) return mostrarErro(resp.error);
 
     meuNome = name;
     meuToken = resp.token;
     salaAtual = resp.room;
+    fotos = resp.avatars || {};
+    historico = resp.history;
     localStorage.setItem("apelido", name);
     // Guardamos a senha só nesta aba, para reconectar se a internet cair
     sessionStorage.setItem("senha-" + roomId, password || "");
@@ -107,9 +230,7 @@ function entrar(roomId, name, password) {
     $("titulo-sala-topo").textContent = salaAtual.name;
     document.title = salaAtual.name + " — papo.";
 
-    $("mensagens").innerHTML = "";
-    ultimoAutor = null;
-    resp.history.forEach(desenharMensagem);
+    desenharTudo();
     rolarParaFim();
 
     $("tela-entrada").classList.add("oculto");
@@ -127,36 +248,57 @@ socket.on("connect", () => {
 });
 
 // ---------- Desenhar mensagens ----------
-function desenharMensagem(msg) {
-  const lista = $("mensagens");
+// Mensagem que só tem emojis (até 6) aparece grande
+function soEmoji(texto) {
+  const qtd = (texto.match(/\p{Extended_Pictographic}/gu) || []).length;
+  const sobra = texto.replace(/[\p{Extended_Pictographic}\p{Emoji_Modifier}‍️\s]/gu, "");
+  return qtd > 0 && qtd <= 6 && sobra === "";
+}
 
-  if (msg.type === "system") {
-    lista.appendChild(criar("div", "msg-sistema", msg.text));
-    ultimoAutor = null;
-    return;
-  }
+// Mesma pessoa, com menos de 5 minutos de diferença = mensagens agrupadas
+function agrupaCom(anterior, msg) {
+  return anterior && anterior.type !== "system" && anterior.author === msg.author &&
+    msg.time - anterior.time < 5 * 60 * 1000;
+}
+
+function desenharTudo() {
+  const lista = $("mensagens");
+  lista.innerHTML = "";
+  historico.forEach((msg, i) => lista.appendChild(criarMensagem(msg, historico[i - 1])));
+}
+
+function criarMensagem(msg, anterior) {
+  if (msg.type === "system") return criar("div", "msg-sistema", msg.text);
 
   const minha = msg.author === meuNome;
-  const div = criar("div", "msg" + (minha ? " minha" : ""));
-  if (msg.author === ultimoAutor) div.classList.add("continua");
-  ultimoAutor = msg.author;
+  const linha = criar("div", "linha" + (minha ? " minha" : ""));
+  if (agrupaCom(anterior, msg)) linha.classList.add("continua");
+  linha.dataset.id = msg.id;
 
-  div.appendChild(criar("div", "autor", msg.author));
+  linha.appendChild(criarAvatar(msg.author, fotos[msg.author]));
+
+  const corpo = criar("div", "corpo");
+  corpo.appendChild(criar("div", "autor", msg.author));
+
+  const area = criar("div", "bolha-area");
+  const bolha = criar("div", "bolha");
 
   if (msg.type === "text") {
-    div.appendChild(criar("div", "conteudo", msg.text));
+    if (soEmoji(msg.text)) bolha.classList.add("so-emoji");
+    bolha.appendChild(document.createTextNode(msg.text));
   }
 
   if (msg.type === "file") {
     const f = msg.file;
     if (f.isImage) {
+      bolha.classList.add("tem-imagem");
       const img = criar("img");
       img.src = f.url;
       img.alt = f.name;
       img.loading = "lazy";
       img.onclick = () => window.open(f.url, "_blank");
       img.onload = rolarSeEstiverNoFim;
-      div.appendChild(img);
+      bolha.appendChild(img);
     } else {
       const link = criar("a", "arquivo");
       link.href = f.url;
@@ -166,12 +308,38 @@ function desenharMensagem(msg) {
       info.appendChild(criar("span", "", f.name));
       info.appendChild(criar("small", "", tamanho(f.size)));
       link.appendChild(info);
-      div.appendChild(link);
+      bolha.appendChild(link);
     }
   }
 
-  div.appendChild(criar("div", "hora", hora(msg.time)));
-  lista.appendChild(div);
+  bolha.appendChild(criar("span", "hora", hora(msg.time)));
+  area.appendChild(bolha);
+
+  const btnReagir = criar("button", "btn-reagir", "😊");
+  btnReagir.title = "Reagir";
+  btnReagir.onclick = (e) => { e.stopPropagation(); abrirBarraReacoes(msg.id, btnReagir); };
+  area.appendChild(btnReagir);
+
+  corpo.appendChild(area);
+  corpo.appendChild(criarReacoes(msg));
+  linha.appendChild(corpo);
+  return linha;
+}
+
+// Os "chips" de reação embaixo da mensagem (ex: ❤️ 2)
+function criarReacoes(msg) {
+  const caixa = criar("div", "reacoes");
+  for (const [emoji, quem] of Object.entries(msg.reactions || {})) {
+    const chip = criar("button", "reacao");
+    if (quem.includes(meuNome)) chip.classList.add("minha-reacao");
+    chip.appendChild(criar("span", "", emoji));
+    chip.appendChild(criar("span", "", String(quem.length)));
+    chip.title = quem.join(", ");
+    chip.onclick = () => reagir(msg.id, emoji);
+    caixa.appendChild(chip);
+  }
+  if (!caixa.children.length) caixa.classList.add("oculto");
+  return caixa;
 }
 
 function estaNoFim() {
@@ -184,7 +352,9 @@ function rolarSeEstiverNoFim() { if (estaNoFim()) rolarParaFim(); }
 // Mensagem nova chegando do servidor
 socket.on("message", (msg) => {
   const estavaNoFim = estaNoFim() || msg.author === meuNome;
-  desenharMensagem(msg);
+  const anterior = historico[historico.length - 1];
+  historico.push(msg);
+  $("mensagens").appendChild(criarMensagem(msg, anterior));
   if (estavaNoFim) rolarParaFim();
   if (document.hidden && msg.author && msg.author !== meuNome) {
     document.title = "(nova) " + salaAtual.name;
@@ -194,12 +364,42 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && salaAtual) document.title = salaAtual.name + " — papo.";
 });
 
-// Lista de quem está online
+// Alguém trocou de foto: redesenha tudo com as fotos novas
+socket.on("avatars", (novas) => {
+  fotos = novas || {};
+  if (!salaAtual) return;
+  const estavaNoFim = estaNoFim();
+  desenharTudo();
+  if (estavaNoFim) rolarParaFim();
+});
+
+// Uma reação mudou: atualiza só os chips daquela mensagem
+socket.on("reaction", ({ msgId, reactions }) => {
+  const msg = historico.find((m) => m.id === msgId);
+  if (!msg) return;
+  msg.reactions = reactions;
+  const linha = document.querySelector(`.linha[data-id="${msgId}"]`);
+  if (linha) linha.querySelector(".reacoes").replaceWith(criarReacoes(msg));
+});
+
+function reagir(msgId, emoji) {
+  socket.emit("react", { msgId, emoji });
+  guardarRecente(emoji);
+}
+
+// Lista de quem está online (com foto)
 socket.on("online", (nomes) => {
   $("qtd-online").textContent = nomes.length;
   const ul = $("lista-online");
   ul.innerHTML = "";
-  nomes.forEach((n) => ul.appendChild(criar("li", "", n === meuNome ? n + " (você)" : n)));
+  nomes.forEach((n) => {
+    const li = criar("li");
+    const foto = criar("span", "com-status");
+    foto.appendChild(criarAvatar(n, fotos[n], "pequeno"));
+    li.appendChild(foto);
+    li.appendChild(criar("span", "", n === meuNome ? n + " (você)" : n));
+    ul.appendChild(li);
+  });
 });
 
 // ---------- "Fulano está digitando..." ----------
@@ -214,12 +414,13 @@ socket.on("typing", ({ name, isTyping }) => {
 });
 
 let timerDigitando = null;
-$("texto").addEventListener("input", () => {
-  // Faz a caixa crescer conforme o texto
+function ajustarAltura() {
   const t = $("texto");
   t.style.height = "auto";
   t.style.height = t.scrollHeight + "px";
-
+}
+$("texto").addEventListener("input", () => {
+  ajustarAltura();
   socket.emit("typing", true);
   clearTimeout(timerDigitando);
   timerDigitando = setTimeout(() => socket.emit("typing", false), 1500);
@@ -233,7 +434,8 @@ function enviarTexto() {
   socket.emit("message", texto);
   socket.emit("typing", false);
   t.value = "";
-  t.style.height = "auto";
+  ajustarAltura();
+  fecharPaineis();
 }
 
 $("form-msg").addEventListener("submit", (e) => { e.preventDefault(); enviarTexto(); });
@@ -242,6 +444,119 @@ $("form-msg").addEventListener("submit", (e) => { e.preventDefault(); enviarText
 $("texto").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); enviarTexto(); }
 });
+
+// ---------- Seletor de emojis ----------
+// O mesmo painel tem dois modos: escrever no texto ou reagir a uma mensagem
+let modoEmoji = { tipo: "texto" };
+
+function recentes() {
+  try { return JSON.parse(localStorage.getItem("emojis-recentes")) || []; } catch { return []; }
+}
+function guardarRecente(emoji) {
+  const lista = [emoji, ...recentes().filter((e) => e !== emoji)].slice(0, 16);
+  localStorage.setItem("emojis-recentes", JSON.stringify(lista));
+}
+
+function montarPainelEmoji() {
+  const abas = $("abas-emoji");
+  const grade = $("grade-emoji");
+  abas.innerHTML = "";
+  grade.innerHTML = "";
+
+  const categorias = [...EMOJIS];
+  const rec = recentes();
+  if (rec.length) categorias.unshift({ nome: "Recentes", icone: "🕘", lista: rec.join(" ") });
+
+  categorias.forEach((cat, i) => {
+    const titulo = criar("div", "titulo", cat.nome);
+    grade.appendChild(titulo);
+    cat.lista.split(" ").filter(Boolean).forEach((emoji) => {
+      const b = criar("button", "", emoji);
+      b.type = "button";
+      b.onclick = () => escolherEmoji(emoji);
+      grade.appendChild(b);
+    });
+
+    const aba = criar("button", i === 0 ? "ativa" : "", cat.icone);
+    aba.type = "button";
+    aba.title = cat.nome;
+    aba.onclick = () => {
+      grade.scrollTop = titulo.offsetTop - grade.offsetTop;
+      abas.querySelectorAll("button").forEach((x) => x.classList.remove("ativa"));
+      aba.classList.add("ativa");
+    };
+    abas.appendChild(aba);
+  });
+}
+
+function escolherEmoji(emoji) {
+  if (modoEmoji.tipo === "reacao") {
+    reagir(modoEmoji.msgId, emoji);
+    fecharPaineis();
+    return;
+  }
+  // Insere o emoji onde está o cursor do texto
+  const t = $("texto");
+  t.setRangeText(emoji, t.selectionStart, t.selectionEnd, "end");
+  t.focus();
+  ajustarAltura();
+  guardarRecente(emoji);
+}
+
+// Posiciona um painel flutuante perto de um botão, sem sair da tela
+function posicionarPerto(painel, botao) {
+  painel.classList.remove("oculto");
+  const r = botao.getBoundingClientRect();
+  const p = painel.getBoundingClientRect();
+  let left = Math.min(r.left, innerWidth - p.width - 10);
+  let top = r.top - p.height - 8;
+  if (top < 10) top = r.bottom + 8;
+  painel.style.left = Math.max(10, left) + "px";
+  painel.style.top = Math.max(10, Math.min(top, innerHeight - p.height - 10)) + "px";
+}
+
+function abrirPainelEmoji(botao, modo) {
+  modoEmoji = modo;
+  montarPainelEmoji();
+  $("barra-reacoes").classList.add("oculto");
+  posicionarPerto($("painel-emoji"), botao);
+}
+
+$("btn-emoji").onclick = (e) => {
+  e.stopPropagation();
+  const aberto = !$("painel-emoji").classList.contains("oculto") && modoEmoji.tipo === "texto";
+  aberto ? fecharPaineis() : abrirPainelEmoji($("btn-emoji"), { tipo: "texto" });
+};
+
+// Barrinha com reações rápidas (👍 ❤️ 😂 ...) + botão para ver todos
+function abrirBarraReacoes(msgId, botao) {
+  const barra = $("barra-reacoes");
+  barra.innerHTML = "";
+  REACOES_RAPIDAS.forEach((emoji) => {
+    const b = criar("button", "", emoji);
+    b.onclick = () => { reagir(msgId, emoji); fecharPaineis(); };
+    barra.appendChild(b);
+  });
+  const mais = criar("button", "", "➕");
+  mais.title = "Mais emojis";
+  mais.onclick = (e) => { e.stopPropagation(); abrirPainelEmoji(botao, { tipo: "reacao", msgId }); };
+  barra.appendChild(mais);
+
+  $("painel-emoji").classList.add("oculto");
+  posicionarPerto(barra, botao);
+}
+
+function fecharPaineis() {
+  $("painel-emoji").classList.add("oculto");
+  $("barra-reacoes").classList.add("oculto");
+}
+
+// Clicar fora fecha os painéis; Esc também
+document.addEventListener("click", (e) => {
+  if (!e.target.closest("#painel-emoji, #barra-reacoes, #btn-emoji")) fecharPaineis();
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") fecharPaineis(); });
+$("mensagens").addEventListener("scroll", () => $("barra-reacoes").classList.add("oculto"));
 
 // ---------- Enviar arquivos ----------
 async function enviarArquivo(arquivo) {
@@ -291,7 +606,7 @@ $("btn-convite").onclick = async () => {
   const link = location.origin + "/?sala=" + salaAtual.id;
   try {
     await navigator.clipboard.writeText(link);
-    aviso("Link copiado! Mande para seus amigos.");
+    aviso("Link copiado! Mande para quem você quer convidar.");
   } catch {
     prompt("Copie o link do convite:", link);
   }

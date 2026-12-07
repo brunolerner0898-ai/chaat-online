@@ -31,6 +31,21 @@ Atenção: no plano grátis do Render o disco é apagado quando o servidor reini
 então histórico e arquivos enviados podem sumir. Para guardar de verdade, use um
 "Persistent Disk" (pago) ou um banco de dados.
 
+## Foto do Google (opcional)
+
+Sem configurar nada, cada pessoa pode enviar uma foto pelo botão "Enviar uma foto".
+Para aparecer o botão "Fazer login com o Google":
+
+1. Acesse https://console.cloud.google.com e crie um projeto.
+2. Menu → "Google Auth Platform" (ou "APIs e serviços → Tela de consentimento OAuth") → Começar.
+   Preencha nome do app e e-mail, escolha "Externo".
+3. Em "Público-alvo" (Audience), adicione os e-mails de quem vai usar como "Usuários de teste".
+4. Em "Clientes" → Criar cliente → "Aplicativo da Web".
+   Em "Origens JavaScript autorizadas", coloque o endereço do seu chat (ex: https://chat-online-xxxx.onrender.com).
+5. Copie o "ID do cliente" (termina em .apps.googleusercontent.com).
+6. No Render → seu serviço → Environment → Add Environment Variable:
+   nome `GOOGLE_CLIENT_ID`, valor = o ID copiado. Salve (o Render reinicia sozinho).
+
 ## Estrutura
 
 ```
@@ -38,6 +53,7 @@ server.js          → servidor (salas, mensagens em tempo real, uploads)
 public/index.html  → estrutura das telas
 public/style.css   → visual
 public/app.js      → lógica do navegador
+public/emojis.js   → lista de emojis do seletor
 data/              → salas e mensagens (criado automaticamente)
 uploads/           → arquivos enviados (criado automaticamente)
 ```

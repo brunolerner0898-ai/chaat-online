@@ -4,6 +4,9 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Papo — Chat Online</title>
+  <!-- Fonte do Google Fonts (se a rede bloquear, usa a fonte do sistema) -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -12,10 +15,24 @@
   <section id="tela-entrada" class="tela">
     <div class="cartao">
       <h1 class="logo">papo<span>.</span></h1>
-      <p class="subtitulo">Chat privado para você e seus amigos</p>
+      <p class="subtitulo">Chat privado para você e quem você convidar</p>
 
       <!-- Aparece quando alguém abre um link de convite -->
       <div id="convite-info" class="convite oculto"></div>
+
+      <!-- Foto de perfil -->
+      <div class="perfil">
+        <button id="btn-foto" class="avatar-grande" title="Escolher foto">
+          <span id="preview-avatar"></span>
+          <span class="avatar-editar">📷</span>
+        </button>
+        <div class="perfil-acoes">
+          <div id="google-btn"></div>
+          <button id="btn-escolher-foto" class="btn-secundario">Enviar uma foto</button>
+          <button id="btn-tirar-foto" class="btn-link oculto">Remover foto</button>
+        </div>
+        <input id="input-foto" type="file" accept="image/*" hidden>
+      </div>
 
       <label>Seu apelido
         <input id="apelido" maxlength="24" placeholder="Ex: Bruno" autocomplete="off">
@@ -24,9 +41,9 @@
       <!-- Criar sala (escondido quando veio de convite) -->
       <div id="bloco-criar">
         <label>Nome da sala
-          <input id="nome-sala" maxlength="40" placeholder="Ex: Galera da faculdade">
+          <input id="nome-sala" maxlength="40" placeholder="Ex: Nós dois 💜">
         </label>
-        <label>Senha da sala <small>(opcional)</small>
+        <label>Senha da sala <small>(recomendado)</small>
           <input id="senha-nova" type="password" maxlength="64" placeholder="Deixe vazio para sem senha">
         </label>
         <button id="btn-criar" class="btn">Criar sala</button>
@@ -68,13 +85,23 @@
       <div id="digitando"></div>
 
       <form id="form-msg">
-        <label id="btn-anexo" title="Enviar arquivo">
-          📎<input id="input-arquivo" type="file" hidden>
+        <label id="btn-anexo" class="btn-icone" title="Enviar arquivo">
+          📎<input id="input-arquivo" type="file" multiple hidden>
         </label>
+        <button id="btn-emoji" class="btn-icone" type="button" title="Emojis">😊</button>
         <textarea id="texto" rows="1" placeholder="Escreva uma mensagem..." maxlength="4000"></textarea>
-        <button class="btn" type="submit">Enviar</button>
+        <button class="btn btn-enviar" type="submit" title="Enviar">➤</button>
       </form>
     </main>
+
+    <!-- Seletor de emojis (o mesmo painel serve para escrever e para reagir) -->
+    <div id="painel-emoji" class="oculto">
+      <div id="abas-emoji"></div>
+      <div id="grade-emoji"></div>
+    </div>
+
+    <!-- Barrinha de reações rápidas que aparece sobre a mensagem -->
+    <div id="barra-reacoes" class="oculto"></div>
 
     <!-- Camada que aparece ao arrastar um arquivo para a tela -->
     <div id="soltar-aqui" class="oculto">Solte para enviar</div>
@@ -84,6 +111,7 @@
 
   <!-- Biblioteca do Socket.IO (o próprio servidor entrega este arquivo) -->
   <script src="/socket.io/socket.io.js"></script>
+  <script src="emojis.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

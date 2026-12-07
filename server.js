@@ -1,7 +1,7 @@
 // =============================================================
-//  SERVIDOR DO CHAT
+//  SERVIDOR DO CHAT  (versão 2: fotos de perfil + reações)
 //  - Express: entrega os arquivos do site e recebe uploads
-//  - Socket.IO: conexão em tempo real (mensagens, online, digitando)
+//  - Socket.IO: conexão em tempo real (mensagens, online, digitando, reações)
 //  - Multer: salva os arquivos enviados na pasta /uploads
 //  - Dados (salas e mensagens) ficam em arquivos JSON na pasta /data
 // =============================================================
@@ -15,6 +15,8 @@ const multer = require("multer");
 const { Server } = require("socket.io");
 
 const PORT = process.env.PORT || 3000;
+// ID do "Login com Google". Se não for configurado, o botão do Google não aparece.
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || "";
 const MAX_FILE_MB = 25;            // tamanho máximo de cada arquivo
 const MAX_HISTORY = 300;           // quantas mensagens guardar por sala
 
@@ -38,7 +40,7 @@ function saveJSON(file, data) {
   fs.writeFileSync(file, JSON.stringify(data, null, 2));
 }
 
-const rooms = loadJSON(ROOMS_FILE, {});       // { salaId: { id, name, passwordHash, createdAt } }
+const rooms = loadJSON(ROOMS_FILE, {});       // { salaId: { id, name, passwordHash, avatars, createdAt } }
 const messages = loadJSON(MESSAGES_FILE, {}); // { salaId: [mensagens...] }
 
 // Salva no disco com um pequeno atraso para não gravar a cada mensagem
@@ -56,6 +58,19 @@ const newId = (bytes = 6) => crypto.randomBytes(bytes).toString("hex");
 const hashPassword = (pwd) =>
   crypto.createHash("sha256").update("chat-salt:" + pwd).digest("hex");
 const clean = (txt, max) => String(txt || "").trim().slice(0, max);
+
+// Aceita só dois tipos de foto de perfil:
+//  1) foto do Google (endereço https://...googleusercontent.com)
+//  2) foto enviada pela pessoa, já reduzida pelo navegador (data:image/...)
+function validAvatar(url) {
+  url = String(url || "");
+  if (/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(url) && url.length < 80000) return url;
+  try {
+    const u = new URL(url);
+    if (u.protocol === "https:" && u.hostname.endsWith(".googleusercontent.com")) return url;
+  } catch {}
+  return null;
+}
 
 function addMessage(roomId, msg) {
   if (!messages[roomId]) messages[roomId] = [];
@@ -96,6 +111,11 @@ app.use(
   })
 );
 
+// Configurações que o navegador precisa saber (ex: se o login Google está ligado)
+app.get("/api/config", (req, res) => {
+  res.json({ googleClientId: GOOGLE_CLIENT_ID || null });
+});
+
 // Criar sala nova
 app.post("/api/rooms", (req, res) => {
   const name = clean(req.body.name, 40) || "Minha sala";
@@ -105,6 +125,7 @@ app.post("/api/rooms", (req, res) => {
     id,
     name,
     passwordHash: password ? hashPassword(password) : null,
+    avatars: {},
     createdAt: Date.now(),
   };
   messages[id] = [];
@@ -151,6 +172,7 @@ app.post("/api/upload", (req, res) => {
       type: "file",
       author: session.name,
       time: Date.now(),
+      reactions: {},
       file: {
         url: "/uploads/" + req.file.filename,
         name: clean(originalName, 120),
@@ -167,7 +189,8 @@ io.on("connection", (socket) => {
   let token = null; // sessão deste navegador
 
   // Entrar numa sala
-  socket.on("join", ({ roomId, name, password }, reply) => {
+  socket.on("join", ({ roomId, name, password, avatar } = {}, reply) => {
+    if (typeof reply !== "function") return;
     const room = rooms[roomId];
     name = clean(name, 24);
     if (!room) return reply({ error: "Sala não encontrada" });
@@ -175,6 +198,13 @@ io.on("connection", (socket) => {
     if (room.passwordHash && hashPassword(clean(password, 64)) !== room.passwordHash) {
       return reply({ error: "Senha incorreta" });
     }
+
+    // Guarda a foto da pessoa nesta sala (ou apaga, se ela tirou a foto)
+    if (!room.avatars) room.avatars = {};
+    const foto = validAvatar(avatar);
+    if (foto) room.avatars[name] = foto;
+    else delete room.avatars[name];
+    scheduleSave();
 
     token = newId(16);
     sessions.set(token, { roomId, name, socketId: socket.id });
@@ -184,8 +214,10 @@ io.on("connection", (socket) => {
       token,
       room: { id: room.id, name: room.name },
       history: messages[roomId] || [],
+      avatars: room.avatars,
     });
 
+    io.to(roomId).emit("avatars", room.avatars);
     addMessage(roomId, { id: newId(), type: "system", text: `${name} entrou na sala`, time: Date.now() });
     io.to(roomId).emit("online", onlineUsers(roomId));
   });
@@ -195,7 +227,28 @@ io.on("connection", (socket) => {
     const s = sessions.get(token);
     text = clean(text, 4000);
     if (!s || !text) return;
-    addMessage(s.roomId, { id: newId(), type: "text", author: s.name, text, time: Date.now() });
+    addMessage(s.roomId, { id: newId(), type: "text", author: s.name, text, time: Date.now(), reactions: {} });
+  });
+
+  // Reagir a uma mensagem com um emoji (clicar de novo remove a reação)
+  socket.on("react", ({ msgId, emoji } = {}) => {
+    const s = sessions.get(token);
+    emoji = clean(emoji, 16);
+    if (!s || !emoji) return;
+    const msg = (messages[s.roomId] || []).find((m) => m.id === msgId);
+    if (!msg || msg.type === "system") return;
+
+    if (!msg.reactions) msg.reactions = {};
+    const quem = msg.reactions[emoji] || [];
+    if (quem.includes(s.name)) {
+      msg.reactions[emoji] = quem.filter((n) => n !== s.name);
+      if (!msg.reactions[emoji].length) delete msg.reactions[emoji];
+    } else {
+      if (Object.keys(msg.reactions).length >= 20 && !msg.reactions[emoji]) return;
+      msg.reactions[emoji] = [...quem, s.name];
+    }
+    scheduleSave();
+    io.to(s.roomId).emit("reaction", { msgId, reactions: msg.reactions });
   });
 
   // "Fulano está digitando..."
@@ -217,4 +270,5 @@ io.on("connection", (socket) => {
 
 server.listen(PORT, () => {
   console.log(`Chat rodando em http://localhost:${PORT}`);
+  if (!GOOGLE_CLIENT_ID) console.log("(Login com Google desligado: variável GOOGLE_CLIENT_ID não definida)");
 });
